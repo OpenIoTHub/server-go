@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -59,7 +60,12 @@ func (sess *SessionsManager) RunTLS() {
 		log.Println(err)
 		return
 	}
-	sess.listenerHdl(&tlsHandshakeListener{Listener: listener, config: tlsConfig, timeout: tlsHandshakeTimeout})
+	// 先计入并发再握手。否则握手的 90 秒内连接不占名额，半开连接可以堆过上限。
+	sess.listenerHdl(&tlsHandshakeListener{
+		Listener: sess.guard.wrapListener(listener),
+		config:   tlsConfig,
+		timeout:  tlsHandshakeTimeout,
+	})
 }
 
 // http(s)代理端口监听
@@ -102,6 +108,7 @@ func (sess *SessionsManager) serveHTTP(addr string, handler http.Handler, tlsCon
 	if err != nil {
 		return err
 	}
+	ln = sess.guard.wrapListener(ln)
 	if tlsConfig != nil {
 		ln = &tlsHandshakeListener{Listener: ln, config: tlsConfig, timeout: tlsHandshakeTimeout}
 	}
@@ -111,7 +118,7 @@ func (sess *SessionsManager) serveHTTP(addr string, handler http.Handler, tlsCon
 		IdleTimeout:       httpIdleTimeout,
 		MaxHeaderBytes:    httpMaxHeaderBytes,
 	}
-	return server.Serve(sess.guard.wrapListener(ln))
+	return server.Serve(ln)
 }
 
 // /////////////////////////
@@ -153,29 +160,76 @@ func (sess *SessionsManager) kcpListenerHdl(listener *kcp.Listener) {
 }
 
 // tlsHandshakeListener 给 TLS 握手加上时限，避免客户端连上后不完成握手。
+// 握手在独立协程里进行，接受循环不会被一条慢握手堵住，后面的连接才能立刻计入并发上限。
 type tlsHandshakeListener struct {
 	net.Listener
 	config  *tls.Config
 	timeout time.Duration
+
+	once      sync.Once
+	ready     chan net.Conn
+	done      chan struct{}
+	mu        sync.Mutex
+	acceptErr error
 }
 
 func (l *tlsHandshakeListener) Accept() (net.Conn, error) {
-	for {
-		raw, err := l.Listener.Accept()
-		if err != nil {
-			return nil, err
+	l.once.Do(l.start)
+	select {
+	case conn := <-l.ready:
+		return conn, nil
+	case <-l.done:
+		select {
+		case conn := <-l.ready:
+			return conn, nil
+		default:
+			return nil, l.errOrClosed()
 		}
-		prepareAccepted(raw)
-		if err := raw.SetDeadline(time.Now().Add(l.timeout)); err != nil {
-			_ = raw.Close()
-			continue
+	}
+}
+
+func (l *tlsHandshakeListener) errOrClosed() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.acceptErr != nil {
+		return l.acceptErr
+	}
+	return net.ErrClosed
+}
+
+func (l *tlsHandshakeListener) start() {
+	l.ready = make(chan net.Conn)
+	l.done = make(chan struct{})
+	go func() {
+		defer close(l.done)
+		for {
+			raw, err := l.Listener.Accept()
+			if err != nil {
+				l.mu.Lock()
+				l.acceptErr = err
+				l.mu.Unlock()
+				return
+			}
+			go l.handshake(raw)
 		}
-		tlsConn := tls.Server(raw, l.config)
-		if err := tlsConn.Handshake(); err != nil {
-			_ = raw.Close()
-			continue
-		}
-		_ = tlsConn.SetDeadline(time.Time{})
-		return tlsConn, nil
+	}()
+}
+
+func (l *tlsHandshakeListener) handshake(raw net.Conn) {
+	prepareAccepted(raw)
+	if err := raw.SetDeadline(time.Now().Add(l.timeout)); err != nil {
+		_ = raw.Close()
+		return
+	}
+	tlsConn := tls.Server(raw, l.config)
+	if err := tlsConn.Handshake(); err != nil {
+		_ = raw.Close()
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+	select {
+	case l.ready <- tlsConn:
+	case <-l.done:
+		_ = tlsConn.Close()
 	}
 }

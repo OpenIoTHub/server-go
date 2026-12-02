@@ -78,6 +78,7 @@ func (sm *SessionsManager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				log.Printf("websocket: %v", err)
 				return
 			}
+			defer conn.Close()
 			io.Join(ws, conn)
 		}).ServeHTTP(w, r)
 		return

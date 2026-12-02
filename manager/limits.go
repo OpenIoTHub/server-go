@@ -46,9 +46,13 @@ func (g *connGuard) init() {
 }
 
 // track 把 conn 计入并发。超限时关闭 conn 并返回 nil。
+// 已经计入的连接（包括包在 TLS 里的）原样返回，避免握手前后各计一次。
 func (g *connGuard) track(conn net.Conn) net.Conn {
 	if conn == nil {
 		return nil
+	}
+	if alreadyTracked(conn) {
+		return conn
 	}
 	g.init()
 	ip := remoteIP(conn.RemoteAddr())
@@ -62,6 +66,25 @@ func (g *connGuard) track(conn net.Conn) net.Conn {
 	g.perIP[ip]++
 	g.mu.Unlock()
 	return &trackedConn{Conn: conn, release: func() { g.release(ip) }}
+}
+
+func alreadyTracked(conn net.Conn) bool {
+	for conn != nil {
+		if _, ok := conn.(*trackedConn); ok {
+			return true
+		}
+		type netConner interface{ NetConn() net.Conn }
+		nc, ok := conn.(netConner)
+		if !ok {
+			return false
+		}
+		next := nc.NetConn()
+		if next == conn {
+			return false
+		}
+		conn = next
+	}
+	return false
 }
 
 func (g *connGuard) release(ip string) {

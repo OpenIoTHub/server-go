@@ -1,6 +1,13 @@
 package manager
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"math/big"
 	"net"
 	"testing"
 	"time"
@@ -323,5 +330,169 @@ func TestHostAndWebsocketHelpers(t *testing.T) {
 	h["Upgrade"] = []string{"WebSocket"}
 	if !isWebsocket(h) {
 		t.Fatal("应识别 WebSocket 升级")
+	}
+}
+
+func selfSignedTLS(t *testing.T) *tls.Config {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}}}
+}
+
+func TestTrackDoesNotDoubleCountTLS(t *testing.T) {
+	old := maxConnsPerIP
+	maxConnsPerIP = 1
+	t.Cleanup(func() { maxConnsPerIP = old })
+
+	var g connGuard
+	left, right := net.Pipe()
+	defer left.Close()
+	addr := &net.TCPAddr{IP: net.ParseIP("203.0.113.8"), Port: 1}
+	tracked := g.track(&addrConn{Conn: right, addr: addr})
+	if tracked == nil {
+		t.Fatal("第一条连接应被接受")
+	}
+	defer tracked.Close()
+	if g.track(tls.Server(tracked, selfSignedTLS(t))) == nil {
+		t.Fatal("包在 TLS 里的已计数连接不应再占名额")
+	}
+	g.mu.Lock()
+	n := g.total
+	g.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("并发计数 = %d，握手前后被各计了一次", n)
+	}
+}
+
+func TestTLSHandshakeCountsBeforeCompletion(t *testing.T) {
+	old := maxConnsPerIP
+	maxConnsPerIP = 1
+	t.Cleanup(func() { maxConnsPerIP = old })
+
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var g connGuard
+	ln := &tlsHandshakeListener{
+		Listener: g.wrapListener(raw),
+		config:   selfSignedTLS(t),
+		timeout:  400 * time.Millisecond,
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	c1, err := net.Dial("tcp", raw.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	deadline := time.Now().Add(time.Second)
+	for {
+		g.mu.Lock()
+		n := g.total
+		g.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("第一条连接在握手完成前没有占住名额")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	c2, err := net.Dial("tcp", raw.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	_ = c2.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	_, err = c2.Read(make([]byte, 1))
+	var ne net.Error
+	if err == nil || (errors.As(err, &ne) && ne.Timeout()) {
+		t.Fatalf("握手尚未结束时，同一 IP 的第二条连接应被立刻关闭: %v", err)
+	}
+
+	_ = c1.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = c1.Read(make([]byte, 1))
+	ne = nil
+	if err == nil || (errors.As(err, &ne) && ne.Timeout()) {
+		t.Fatalf("超时的 TLS 握手应关闭连接: %v", err)
+	}
+
+	deadline = time.Now().Add(time.Second)
+	for {
+		g.mu.Lock()
+		n := g.total
+		g.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("握手超时后名额没有释放")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	c3, err := net.Dial("tcp", raw.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	_ = c3.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	_, err = c3.Read(make([]byte, 1))
+	ne = nil
+	if err == nil || !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("名额释放后新连接不应立刻被关掉: %v", err)
+	}
+}
+
+func TestReplacedSessionClosesOldConn(t *testing.T) {
+	sm := &SessionsManager{Session: map[string]*session.Session{}}
+	oldClient, oldServer := net.Pipe()
+	defer oldClient.Close()
+	first := session.New("run-replace", "linux", "amd64", "t", "tok", true, oldServer, nil)
+	sm.SetSession(first.Id, first)
+
+	newClient, newServer := net.Pipe()
+	defer newClient.Close()
+	second := session.New(first.Id, "linux", "amd64", "t", "tok", true, newServer, nil)
+	sm.SetSession(second.Id, second)
+	defer second.Shutdown()
+
+	_ = oldClient.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := oldClient.Read(make([]byte, 1)); err == nil {
+		t.Fatal("被顶替的旧会话应关闭主连接")
+	}
+	got, err := sm.GetSessionByID(first.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != second {
+		t.Fatal("表里应是新会话")
 	}
 }
