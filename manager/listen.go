@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"time"
 )
 
 var autocertManager = &autocert.Manager{
@@ -16,7 +17,7 @@ var autocertManager = &autocert.Manager{
 	//HostPolicy: func(_ context.Context, host string) error { return nil },
 }
 
-func (sess SessionsManager) RunKCP() {
+func (sess *SessionsManager) RunKCP() {
 	listener, err := kcp.ListenWithOptions(fmt.Sprintf(":%d", config.ConfigMode.Common.KcpPort), nil, 10, 3)
 	if err != nil {
 		log.Println(err)
@@ -25,7 +26,7 @@ func (sess SessionsManager) RunKCP() {
 	sess.kcpListenerHdl(listener)
 }
 
-func (sess SessionsManager) RunTCP() {
+func (sess *SessionsManager) RunTCP() {
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", config.ConfigMode.Common.TcpPort))
 	if err != nil {
 		log.Println(err)
@@ -34,7 +35,7 @@ func (sess SessionsManager) RunTCP() {
 	sess.listenerHdl(listener)
 }
 
-func (sess SessionsManager) RunTLS() {
+func (sess *SessionsManager) RunTLS() {
 	//_, err := os.Stat(config.ConfigMode.Security.TlsCertFilePath)
 	//if err != nil {
 	//	log.Printf("warning:File Path:%s Not Exist! So tls server NOT Available!", config.ConfigMode.Security.TlsCertFilePath)
@@ -53,17 +54,16 @@ func (sess SessionsManager) RunTLS() {
 	//}
 	//tlsConfig := &tls.Config{Certificates: []tls.Certificate{cer}}
 	tlsConfig := autocertManager.TLSConfig()
-	listener, err := tls.Listen("tcp", fmt.Sprintf(":%d", config.ConfigMode.Common.TlsPort), tlsConfig)
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", config.ConfigMode.Common.TlsPort))
 	if err != nil {
 		log.Println(err)
 		return
 	}
-	sess.listenerHdl(listener)
+	sess.listenerHdl(&tlsHandshakeListener{Listener: listener, config: tlsConfig, timeout: tlsHandshakeTimeout})
 }
 
 // http(s)代理端口监听
-func (sess SessionsManager) StartHttpListenAndServ() {
-	var err error
+func (sess *SessionsManager) StartHttpListenAndServ() {
 	//dir := file.CacheDir()
 	//if err := os.MkdirAll(dir, 0700); err != nil {
 	//	log.Printf("没有使用缓存目录来存放https证书: %v", err)
@@ -72,47 +72,46 @@ func (sess SessionsManager) StartHttpListenAndServ() {
 	//}
 
 	go func() {
-		serverHttp := http.Server{
-			Addr:    fmt.Sprintf(":%d", config.ConfigMode.Common.HttpPort),
-			Handler: autocertManager.HTTPHandler(&sess),
-		}
+		handler := autocertManager.HTTPHandler(sess)
+		addr := fmt.Sprintf(":%d", config.ConfigMode.Common.HttpPort)
 		log.Printf("请访问浏览器访问http://127.0.0.1:%d/查看管理界面\n", config.ConfigMode.Common.HttpPort)
-		err = serverHttp.ListenAndServe()
-		if err != nil {
+		if err := sess.serveHTTP(addr, handler, nil); err != nil {
 			log.Println(err.Error())
-			serverHttp = http.Server{
-				Addr:    fmt.Sprintf(":%s", "1083"),
-				Handler: autocertManager.HTTPHandler(&sess),
-			}
 			log.Printf("%d端口被占用，请访问http://127.0.0.1:1083/\n", config.DefaultHttpPort)
-			err = serverHttp.ListenAndServe()
-			if err != nil {
+			if err = sess.serveHTTP(":1083", handler, nil); err != nil {
 				log.Println(err.Error())
 			}
 		}
 	}()
 
 	go func() {
-		serverHttps := http.Server{
-			Addr:      fmt.Sprintf(":%d", config.ConfigMode.Common.HttpsPort),
-			Handler:   &sess,
-			TLSConfig: autocertManager.TLSConfig(),
-		}
-		err = serverHttps.ListenAndServeTLS("", "")
-		if err != nil {
+		tlsConfig := autocertManager.TLSConfig()
+		addr := fmt.Sprintf(":%d", config.ConfigMode.Common.HttpsPort)
+		if err := sess.serveHTTP(addr, sess, tlsConfig); err != nil {
 			log.Println(err.Error())
-			serverHttps = http.Server{
-				Addr:      fmt.Sprintf(":%s", "1443"),
-				Handler:   &sess,
-				TLSConfig: autocertManager.TLSConfig(),
-			}
 			log.Println("1443端口被占用，请访问https://127.0.0.1:1443/")
-			err = serverHttps.ListenAndServeTLS("", "")
-			if err != nil {
+			if err = sess.serveHTTP(":1443", sess, tlsConfig); err != nil {
 				log.Println(err.Error())
 			}
 		}
 	}()
+}
+
+func (sess *SessionsManager) serveHTTP(addr string, handler http.Handler, tlsConfig *tls.Config) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	if tlsConfig != nil {
+		ln = &tlsHandshakeListener{Listener: ln, config: tlsConfig, timeout: tlsHandshakeTimeout}
+	}
+	server := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		IdleTimeout:       httpIdleTimeout,
+		MaxHeaderBytes:    httpMaxHeaderBytes,
+	}
+	return server.Serve(sess.guard.wrapListener(ln))
 }
 
 // /////////////////////////
@@ -120,24 +119,27 @@ func (sess SessionsManager) StartHttpListenAndServ() {
 // ////  Listenner处理
 // ////
 // /////////////////////////
-func (sess SessionsManager) listenerHdl(listener net.Listener) {
+func (sess *SessionsManager) listenerHdl(listener net.Listener) {
 	defer listener.Close()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			log.Println(err.Error())
+			time.Sleep(50 * time.Millisecond)
 			continue
 		}
+		prepareAccepted(conn)
 		go sess.connHdl(conn)
 	}
 }
 
-func (sess SessionsManager) kcpListenerHdl(listener *kcp.Listener) {
+func (sess *SessionsManager) kcpListenerHdl(listener *kcp.Listener) {
 	defer listener.Close()
 	for {
 		conn, err := listener.AcceptKCP()
 		if err != nil {
 			log.Println(err.Error())
+			time.Sleep(50 * time.Millisecond)
 			continue
 		}
 		conn.SetStreamMode(true)
@@ -147,5 +149,33 @@ func (sess SessionsManager) kcpListenerHdl(listener *kcp.Listener) {
 		conn.SetMtu(1472)
 		conn.SetACKNoDelay(true)
 		go sess.connHdl(conn)
+	}
+}
+
+// tlsHandshakeListener 给 TLS 握手加上时限，避免客户端连上后不完成握手。
+type tlsHandshakeListener struct {
+	net.Listener
+	config  *tls.Config
+	timeout time.Duration
+}
+
+func (l *tlsHandshakeListener) Accept() (net.Conn, error) {
+	for {
+		raw, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		prepareAccepted(raw)
+		if err := raw.SetDeadline(time.Now().Add(l.timeout)); err != nil {
+			_ = raw.Close()
+			continue
+		}
+		tlsConn := tls.Server(raw, l.config)
+		if err := tlsConn.Handshake(); err != nil {
+			_ = raw.Close()
+			continue
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+		return tlsConn, nil
 	}
 }

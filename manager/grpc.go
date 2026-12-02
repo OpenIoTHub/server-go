@@ -19,32 +19,42 @@ import (
 func (sm *SessionsManager) StartgRpcListenAndServ() {
 	go func() {
 		//TODO 如果是IP则使用不安全的连接，如果是域名则使用安全的连接
-		var s *grpc.Server
-		if net.ParseIP(config.ConfigMode.PublicIp) == nil {
-			s = grpc.NewServer(grpc.Creds(credentials.NewTLS(autocertManager.TLSConfig())))
-		} else {
-			s = grpc.NewServer()
+		opts := []grpc.ServerOption{
+			grpc.MaxConcurrentStreams(256),
+			grpc.ConnectionTimeout(tlsHandshakeTimeout),
 		}
+		if net.ParseIP(config.ConfigMode.PublicIp) == nil {
+			opts = append(opts, grpc.Creds(credentials.NewTLS(autocertManager.TLSConfig())))
+		}
+		s := grpc.NewServer(opts...)
 		pb.RegisterHttpManagerServer(s, sm)
 		lis, err := net.Listen("tcp", fmt.Sprintf(":%d", config.ConfigMode.Common.GrpcPort))
 		if err != nil {
-			log.Fatalf("failed to listen: %v", err)
+			log.Printf("grpc listen: %v", err)
 			return
 		}
 		reflection.Register(s)
-		if err := s.Serve(lis); err != nil {
-			log.Fatalf("failed to serve: %v", err)
+		if err := s.Serve(sm.guard.wrapListener(lis)); err != nil {
+			log.Printf("grpc serve: %v", err)
 		}
 	}()
 }
 
-func (sm *SessionsManager) CreateOneHTTP(ctx context.Context, in *pb.HTTPConfig) (*pb.HTTPConfig, error) {
-	err := authOpenIoTHubGrpc(ctx, in.RunId)
-	if err != nil {
-		return in, status.Errorf(codes.Unauthenticated, "%s", err.Error())
+func validateHTTPConfig(in *pb.HTTPConfig) error {
+	if in == nil || !validDomain(in.Domain) || !validRemoteIP(in.RemoteIP) {
+		return status.Error(codes.InvalidArgument, "invalid http proxy config")
 	}
-	log.Println("CreateOneHTTP:", in.Domain)
-	return in, sm.AddOrUpdateHttpProxy(&HttpProxy{
+	if in.RemotePort <= 0 || in.RemotePort > 65535 {
+		return status.Error(codes.InvalidArgument, "invalid remote port")
+	}
+	if !validCredential(in.UserName) || !validCredential(in.Password) || len(in.Description) > maxDescriptionLen {
+		return status.Error(codes.InvalidArgument, "invalid http proxy config")
+	}
+	return nil
+}
+
+func httpProxyFromConfig(in *pb.HTTPConfig) *HttpProxy {
+	return &HttpProxy{
 		Domain:      in.Domain,
 		RunId:       in.RunId,
 		RemoteIP:    in.RemoteIP,
@@ -53,49 +63,65 @@ func (sm *SessionsManager) CreateOneHTTP(ctx context.Context, in *pb.HTTPConfig)
 		Password:    in.Password,
 		IfHttps:     in.IfHttps,
 		Description: in.Description,
-	})
+	}
+}
+
+func (sm *SessionsManager) CreateOneHTTP(ctx context.Context, in *pb.HTTPConfig) (*pb.HTTPConfig, error) {
+	claims, err := authOpenIoTHubGrpc(ctx, in.GetRunId())
+	if err != nil {
+		return in, err
+	}
+	if err = validateHTTPConfig(in); err != nil {
+		return in, err
+	}
+	in.RunId = claims.RunId
+	log.Println("CreateOneHTTP:", in.Domain)
+	return in, sm.AddOrUpdateHttpProxy(httpProxyFromConfig(in))
 }
 
 func (sm *SessionsManager) UpdateOneHTTP(ctx context.Context, in *pb.HTTPConfig) (*pb.HTTPConfig, error) {
-	err := authOpenIoTHubGrpc(ctx, in.RunId)
+	claims, err := authOpenIoTHubGrpc(ctx, in.GetRunId())
 	if err != nil {
-		return in, status.Errorf(codes.Unauthenticated, "%s", err.Error())
+		return in, err
 	}
+	if err = validateHTTPConfig(in); err != nil {
+		return in, err
+	}
+	in.RunId = claims.RunId
 	log.Println("UpdateOneHTTP:", in.Domain)
-	h := &HttpProxy{
-		Domain:      in.Domain,
-		RunId:       in.RunId,
-		RemoteIP:    in.RemoteIP,
-		RemotePort:  int(in.RemotePort),
-		UserName:    in.UserName,
-		Password:    in.Password,
-		IfHttps:     in.IfHttps,
-		Description: in.Description,
+	if existing, err := sm.GetOneHttpProxy(in.Domain); err == nil && existing.RunId != "" && existing.RunId != claims.RunId {
+		return in, status.Error(codes.PermissionDenied, "domain not owned by this run id")
 	}
-	sm.DelHttpProxy(h.Domain)
-	return in, sm.AddOrUpdateHttpProxy(h)
+	sm.DelHttpProxy(in.Domain)
+	return in, sm.AddOrUpdateHttpProxy(httpProxyFromConfig(in))
 }
 
 func (sm *SessionsManager) DeleteOneHTTP(ctx context.Context, in *pb.HTTPConfig) (*emptypb.Empty, error) {
-	err := authOpenIoTHubGrpc(ctx, in.RunId)
+	claims, err := authOpenIoTHubGrpc(ctx, in.GetRunId())
 	if err != nil {
-		return &emptypb.Empty{}, status.Errorf(codes.Unauthenticated, "%s", err.Error())
+		return &emptypb.Empty{}, err
 	}
 	log.Println("DeleteOneHTTP:", in.Domain)
-	//TODO 验证要删除的域名的所属id是否和token的id一致
+	if in.Domain != "" {
+		if existing, err := sm.GetOneHttpProxy(in.Domain); err == nil && existing.RunId != "" && existing.RunId != claims.RunId {
+			return &emptypb.Empty{}, status.Error(codes.PermissionDenied, "domain not owned by this run id")
+		}
+	}
 	sm.DelHttpProxy(in.Domain)
 	return &emptypb.Empty{}, nil
-
 }
 
 func (sm *SessionsManager) GetOneHTTP(ctx context.Context, in *pb.HTTPConfig) (*pb.HTTPConfig, error) {
-	err := authOpenIoTHubGrpc(ctx, in.RunId)
+	claims, err := authOpenIoTHubGrpc(ctx, in.GetRunId())
 	if err != nil {
-		return in, status.Errorf(codes.Unauthenticated, "%s", err.Error())
+		return in, err
 	}
 	config, err := sm.GetOneHttpProxy(in.Domain)
 	if err != nil {
 		return &pb.HTTPConfig{}, err
+	}
+	if config.RunId != claims.RunId {
+		return &pb.HTTPConfig{}, status.Error(codes.PermissionDenied, "domain not owned by this run id")
 	}
 	return &pb.HTTPConfig{
 		Domain:           config.Domain,
@@ -107,17 +133,17 @@ func (sm *SessionsManager) GetOneHTTP(ctx context.Context, in *pb.HTTPConfig) (*
 		IfHttps:          config.IfHttps,
 		Description:      config.Description,
 		RemotePortStatus: config.RemotePortStatus,
-	}, err
+	}, nil
 }
 
 func (sm *SessionsManager) GetAllHTTP(ctx context.Context, in *pb.Device) (*pb.HTTPList, error) {
 	var cfgs []*pb.HTTPConfig
-	err := authOpenIoTHubGrpc(ctx, in.RunId)
+	claims, err := authOpenIoTHubGrpc(ctx, in.RunId)
 	if err != nil {
-		return &pb.HTTPList{HTTPConfigs: cfgs}, status.Errorf(codes.Unauthenticated, "%s", err.Error())
+		return &pb.HTTPList{HTTPConfigs: cfgs}, err
 	}
 	for _, config := range sm.GetAllHttpProxy() {
-		if config.RunId == in.RunId && config.RemoteIP == in.Addr {
+		if config.RunId == claims.RunId && config.RemoteIP == in.Addr {
 			cfgs = append(cfgs, &pb.HTTPConfig{
 				Domain:           config.Domain,
 				RunId:            config.RunId,

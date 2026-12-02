@@ -20,8 +20,9 @@ func NewRuntimeStorageRedisImp(redisPool *redis.Pool) *RuntimeStorageRedisImp {
 func (r *RuntimeStorageRedisImp) getRedisConn() (redis.Conn, error) {
 	conn := r.RedisPool.Get()
 	if err := conn.Err(); err != nil {
+		_ = conn.Close()
 		log.Println("Get Redis Connection failed: ", err)
-		return conn, err
+		return nil, err
 	}
 	return conn, nil
 }

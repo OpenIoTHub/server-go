@@ -13,6 +13,26 @@ import (
 
 var ConfigMode models.ServerConfig
 
+// VerifyGatewayToken 为 true 时，网关登录会按 login_key 做 HS256 验签并检查 gateway 权限。
+// 默认关闭，与已发布的 server-go 行为一致：只解码 RunId，不因签名或过期拒绝现网网关。
+// 在配置 security.verify_gateway_token 中打开。无论是否打开，工作连接的 Secret 都必须与该次登录的 token 相同。
+var VerifyGatewayToken bool
+
+func loadVerifyGatewayToken(content []byte) {
+	var extra struct {
+		Security struct {
+			VerifyGatewayToken bool `yaml:"verify_gateway_token"`
+		} `yaml:"security"`
+	}
+	if err := yaml.Unmarshal(content, &extra); err != nil {
+		return
+	}
+	VerifyGatewayToken = extra.Security.VerifyGatewayToken
+	if VerifyGatewayToken {
+		log.Println("已开启网关登录令牌校验")
+	}
+}
+
 func LoadConfig() (err error) {
 	//是否是snapcraft应用，如果是则从snapcraft指定的工作目录保存配置文件
 	appDataPath, havaAppDataPath := os.LookupEnv("SNAP_USER_DATA")
@@ -97,6 +117,7 @@ func GetConfig(configFilePath string) (configMode models.ServerConfig, err error
 			return
 		}
 	}
+	loadVerifyGatewayToken(content)
 	return
 }
 

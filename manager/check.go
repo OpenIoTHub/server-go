@@ -11,23 +11,22 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"log"
+	"time"
 )
 
 // 检查远端网关口的可用性，可用true
 func (sm *SessionsManager) CheckRemoteStatus(targetType, runId, remoteIp string, remotePort int) (bool, error) {
 	stream, err := sm.GetStreamByID(runId)
-	defer func() {
-		if stream != nil {
-			err := stream.Close()
-			if err != nil {
-				log.Println(err.Error())
-			}
-		}
-	}()
 	if err != nil {
 		log.Printf("get stream err: %v", err)
 		return false, err
 	}
+	defer func() {
+		if err := stream.Close(); err != nil {
+			log.Println(err.Error())
+		}
+	}()
+	_ = stream.SetDeadline(time.Now().Add(checkStatusTimeout))
 	msgsd := &models.CheckStatusRequest{
 		Type: targetType,
 		Addr: fmt.Sprintf("%s:%d", remoteIp, remotePort),
@@ -67,38 +66,34 @@ func (sm *SessionsManager) UpdateAllHttpRemotePortStatus() {
 }
 
 func checkOpenIoTHubToken(key, tokenStr, id string) (token *models.TokenClaims, err error) {
-	token, err = models.DecodeToken(key, tokenStr)
+	token, err = decodeSignedToken(key, tokenStr)
 	if err != nil {
 		log.Println(err.Error())
-		return
+		return nil, err
 	}
 	if !token.IfContainPermission(models.PermissionOpenIoTHubLogin) {
 		log.Printf("token type err ,%+v not 2(OpenIoTHub)", token.Permission)
 		return nil, errors.New("not gateway token")
 	}
-	//一个是网关的id一个是http的唯一记录id
-	//if token.RunId != id {
-	//	log.Printf("RunId: %s not %s", token.RunId, id)
-	//	return nil, errors.New("id check error")
-	//}
+	if id != "" && token.RunId != id {
+		log.Printf("RunId: %s not %s", token.RunId, id)
+		return nil, errors.New("id check error")
+	}
 	return
 }
 
-func authOpenIoTHubGrpc(ctx context.Context, id string) (err error) {
-	var jwt string
+func authOpenIoTHubGrpc(ctx context.Context, id string) (*models.TokenClaims, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return status.Errorf(codes.Unauthenticated, "metadata.FromIncomingContext err")
+		return nil, status.Errorf(codes.Unauthenticated, "metadata.FromIncomingContext err")
 	}
-	if jwts, ok := md["jwt"]; ok {
-		jwt = jwts[0]
-	} else {
-		return status.Errorf(codes.Unauthenticated, "jwt is empty")
+	jwts, ok := md["jwt"]
+	if !ok || len(jwts) == 0 || jwts[0] == "" {
+		return nil, status.Errorf(codes.Unauthenticated, "jwt is empty")
 	}
-
-	_, err = checkOpenIoTHubToken(config.ConfigMode.Security.LoginKey, jwt, id)
+	token, err := checkOpenIoTHubToken(config.ConfigMode.Security.LoginKey, jwts[0], id)
 	if err != nil {
-		return status.Errorf(codes.Unauthenticated, "%s", err.Error())
+		return nil, status.Errorf(codes.Unauthenticated, "%s", err.Error())
 	}
-	return nil
+	return token, nil
 }

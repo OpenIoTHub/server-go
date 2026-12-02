@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"github.com/OpenIoTHub/utils/models"
 	"github.com/OpenIoTHub/utils/msg"
-	"log"
 	"net"
 )
 
@@ -14,16 +13,10 @@ func (sm *SessionsManager) ConnectToTcp(runId, remoteIp string, remotePort int) 
 	if err != nil {
 		return nil, err
 	}
-	msgsd := &models.ConnectTCP{
+	return writeAndReturn(stream, &models.ConnectTCP{
 		TargetIP:   remoteIp,
 		TargetPort: remotePort,
-	}
-	err = msg.WriteMsg(stream, msgsd)
-	if err != nil {
-		log.Printf("%s", err.Error())
-		return nil, err
-	}
-	return stream, nil
+	})
 }
 
 func (sm *SessionsManager) ConnectToTls(runId, remoteIp string, remotePort int) (net.Conn, error) {
@@ -31,16 +24,10 @@ func (sm *SessionsManager) ConnectToTls(runId, remoteIp string, remotePort int) 
 	if err != nil {
 		return nil, err
 	}
-	msgsd := &models.ConnectSTCP{
+	return writeAndReturn(stream, &models.ConnectSTCP{
 		TargetIP:   remoteIp,
 		TargetPort: remotePort,
-	}
-	err = msg.WriteMsg(stream, msgsd)
-	if err != nil {
-		log.Printf("%s", err.Error())
-		return nil, err
-	}
-	return stream, nil
+	})
 }
 
 // Connect to udp
@@ -49,16 +36,10 @@ func (sm *SessionsManager) ConnectToUdp(runId, remoteIp string, remotePort int) 
 	if err != nil {
 		return nil, err
 	}
-	msgsd := &models.ConnectUDP{
+	return writeAndReturn(stream, &models.ConnectUDP{
 		TargetIP:   remoteIp,
 		TargetPort: remotePort,
-	}
-	err = msg.WriteMsg(stream, msgsd)
-	if err != nil {
-		log.Printf("%s", err.Error())
-		return nil, err
-	}
-	return stream, nil
+	})
 }
 
 // Connect to Serial Port
@@ -67,19 +48,7 @@ func (sm *SessionsManager) ConnectToSerialPort(runId string, msgsd *models.Conne
 	if err != nil {
 		return nil, err
 	}
-	//msgsd := &models.ConnectSerialPort{
-	//	PortName: "COM4",
-	//	BaudRate: 115200,
-	//	DataBits: 8,
-	//	StopBits: 1,
-	//	MinimumReadSize: 4,
-	//}
-	err = msg.WriteMsg(stream, msgsd)
-	if err != nil {
-		log.Printf("%s", err.Error())
-		return nil, err
-	}
-	return stream, nil
+	return writeAndReturn(stream, msgsd)
 }
 
 func (sm *SessionsManager) ConnectToTapTun(runId string) (net.Conn, error) {
@@ -87,15 +56,7 @@ func (sm *SessionsManager) ConnectToTapTun(runId string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	msgsd := &models.NewService{
-		Type: "tap",
-	}
-	err = msg.WriteMsg(stream, msgsd)
-	if err != nil {
-		log.Printf("%s", err.Error())
-		return nil, err
-	}
-	return stream, nil
+	return writeAndReturn(stream, &models.NewService{Type: "tap"})
 }
 
 func (sm *SessionsManager) ConnectToSSH(runId, remoteIP string, remotePort int, userName, passWord string) (stream net.Conn, err error) {
@@ -103,18 +64,12 @@ func (sm *SessionsManager) ConnectToSSH(runId, remoteIP string, remotePort int, 
 	if err != nil {
 		return nil, err
 	}
-	msgsd := &models.ConnectSSH{
+	return writeAndReturn(stream, &models.ConnectSSH{
 		TargetIP:   remoteIP,
 		TargetPort: remotePort,
 		UserName:   userName,
 		PassWord:   passWord,
-	}
-	err = msg.WriteMsg(stream, msgsd)
-	if err != nil {
-		log.Printf("%s", err.Error())
-		return nil, err
-	}
-	return stream, nil
+	})
 }
 
 func (sm *SessionsManager) ConnectToWs(runId, targetUrl, protocol, origin string) (net.Conn, error) {
@@ -122,32 +77,27 @@ func (sm *SessionsManager) ConnectToWs(runId, targetUrl, protocol, origin string
 	if err != nil {
 		return nil, err
 	}
-	msgsd := &models.ConnectWs{
+	return writeAndReturn(stream, &models.ConnectWs{
 		TargetUrl: targetUrl,
 		Protocol:  protocol,
 		Origin:    origin,
-	}
-	err = msg.WriteMsg(stream, msgsd)
-	if err != nil {
-		log.Printf("%s", err.Error())
-		return nil, err
-	}
-	return stream, nil
+	})
 }
 
 func (sm *SessionsManager) ListenMulticastUDP(runId, ip string, port uint) (net.Conn, error) {
-	//"224.0.0.50:9898"
 	stream, err := sm.GetStreamByID(runId)
 	if err != nil {
 		return nil, err
 	}
-	msgsd := &models.NewService{
+	return writeAndReturn(stream, &models.NewService{
 		Type:   "ListenMulticastUDP",
 		Config: fmt.Sprintf("%s:%d", ip, port),
-	}
-	err = msg.WriteMsg(stream, msgsd)
-	if err != nil {
-		log.Printf("%s", err.Error())
+	})
+}
+
+func writeAndReturn(stream net.Conn, message interface{}) (net.Conn, error) {
+	if err := msg.WriteMsg(stream, message); err != nil {
+		_ = stream.Close()
 		return nil, err
 	}
 	return stream, nil
