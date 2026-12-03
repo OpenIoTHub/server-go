@@ -319,17 +319,15 @@ func TestSilentConnIsClosed(t *testing.T) {
 	}
 }
 
-func TestHostAndWebsocketHelpers(t *testing.T) {
+func TestHostHelpers(t *testing.T) {
 	if got := hostWithoutPort("[2001:db8::1]:443"); got != "2001:db8::1" {
 		t.Fatalf("ipv6 host = %q", got)
 	}
 	if got := hostWithoutPort("example.com:8080"); got != "example.com" {
 		t.Fatalf("host = %q", got)
 	}
-	h := make(map[string][]string)
-	h["Upgrade"] = []string{"WebSocket"}
-	if !isWebsocket(h) {
-		t.Fatal("应识别 WebSocket 升级")
+	if got := hostWithoutPort("Example.COM.:8080"); got != "example.com" {
+		t.Fatalf("域名应归一为小写且不带末尾的点: %q", got)
 	}
 }
 

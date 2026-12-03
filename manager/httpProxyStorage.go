@@ -2,12 +2,12 @@ package manager
 
 import (
 	"encoding/json"
-	"log"
 )
 
-// TODO 根据配置文件确定从内存获取映射表还是redis
+// 映射表的键是归一后的域名（normalizeDomain）：写入、查询、删除都先归一，
+// 否则 Example.com 建的映射用 example.com 访问不到。
 func (sm *SessionsManager) GetOneHttpProxy(domain string) (*HttpProxy, error) {
-	log.Println("query:", domain)
+	domain = normalizeDomain(domain)
 	hpBytes, err := sm.HttpProxyRuntimeStorage.GetValueByKeyToBytes(domain)
 	if err != nil {
 		return nil, err
@@ -47,11 +47,11 @@ func (sm *SessionsManager) AddOrUpdateHttpProxy(httpProxy *HttpProxy) error {
 	if err != nil {
 		return err
 	}
-	return sm.HttpProxyRuntimeStorage.SetValueByKey(httpProxy.Domain, httpProxyBytes)
+	return sm.HttpProxyRuntimeStorage.SetValueByKey(normalizeDomain(httpProxy.Domain), httpProxyBytes)
 }
 
 func (sm *SessionsManager) DelHttpProxy(domain string) {
-	sm.HttpProxyRuntimeStorage.DelValueByKey(domain)
+	sm.HttpProxyRuntimeStorage.DelValueByKey(normalizeDomain(domain))
 }
 
 func (sm *SessionsManager) UpdateHttpProxyByMap(HttpProxyMap map[string]*HttpProxy) {

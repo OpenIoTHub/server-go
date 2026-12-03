@@ -53,6 +53,15 @@ func validateHTTPConfig(in *pb.HTTPConfig) error {
 	return nil
 }
 
+// ownedByAnother 判断 domain 是否已经映射给了别的 RunId。
+func (sm *SessionsManager) ownedByAnother(domain, runId string) bool {
+	if domain == "" {
+		return false
+	}
+	existing, err := sm.GetOneHttpProxy(domain)
+	return err == nil && existing.RunId != "" && existing.RunId != runId
+}
+
 func httpProxyFromConfig(in *pb.HTTPConfig) *HttpProxy {
 	return &HttpProxy{
 		Domain:      in.Domain,
@@ -76,6 +85,10 @@ func (sm *SessionsManager) CreateOneHTTP(ctx context.Context, in *pb.HTTPConfig)
 	}
 	in.RunId = claims.RunId
 	log.Println("CreateOneHTTP:", in.Domain)
+	// 创建会覆盖同名映射，所以和更新、删除一样要查归属，否则任何合法 token 都能把别人的域名指到自己的网关。
+	if sm.ownedByAnother(in.Domain, claims.RunId) {
+		return in, status.Error(codes.PermissionDenied, "domain not owned by this run id")
+	}
 	return in, sm.AddOrUpdateHttpProxy(httpProxyFromConfig(in))
 }
 
@@ -89,7 +102,7 @@ func (sm *SessionsManager) UpdateOneHTTP(ctx context.Context, in *pb.HTTPConfig)
 	}
 	in.RunId = claims.RunId
 	log.Println("UpdateOneHTTP:", in.Domain)
-	if existing, err := sm.GetOneHttpProxy(in.Domain); err == nil && existing.RunId != "" && existing.RunId != claims.RunId {
+	if sm.ownedByAnother(in.Domain, claims.RunId) {
 		return in, status.Error(codes.PermissionDenied, "domain not owned by this run id")
 	}
 	sm.DelHttpProxy(in.Domain)
@@ -102,10 +115,8 @@ func (sm *SessionsManager) DeleteOneHTTP(ctx context.Context, in *pb.HTTPConfig)
 		return &emptypb.Empty{}, err
 	}
 	log.Println("DeleteOneHTTP:", in.Domain)
-	if in.Domain != "" {
-		if existing, err := sm.GetOneHttpProxy(in.Domain); err == nil && existing.RunId != "" && existing.RunId != claims.RunId {
-			return &emptypb.Empty{}, status.Error(codes.PermissionDenied, "domain not owned by this run id")
-		}
+	if sm.ownedByAnother(in.Domain, claims.RunId) {
+		return &emptypb.Empty{}, status.Error(codes.PermissionDenied, "domain not owned by this run id")
 	}
 	sm.DelHttpProxy(in.Domain)
 	return &emptypb.Empty{}, nil
