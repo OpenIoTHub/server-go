@@ -340,6 +340,9 @@ func TestHTTPMappingOwnership(t *testing.T) {
 		if status.Code(err) != codes.PermissionDenied {
 			t.Fatalf("%s: 另一个 RunId 应被拒绝，得到 %v", what, err)
 		}
+		if !strings.Contains(err.Error(), "domain not owned by this run id: run-owner") {
+			t.Fatalf("%s: 拒绝信息应带上当前属主 RunId，得到 %v", what, err)
+		}
 	}
 	// 域名大小写不同也是同一条映射
 	theirs := &pb.HTTPConfig{RunId: "run-other", Domain: "owned.EXAMPLE.com", RemoteIP: "10.0.0.9", RemotePort: 9}
@@ -369,5 +372,31 @@ func TestHTTPMappingOwnership(t *testing.T) {
 	}
 	if _, err := sm.CreateOneHTTP(other, theirs); err != nil {
 		t.Fatalf("属主删除后别的 RunId 应能使用该域名: %v", err)
+	}
+}
+
+// RunId 只是大小写不同时仍是同一个网关，可以改自己的映射，别的网关不行。
+func TestHTTPMappingRunIDCase(t *testing.T) {
+	const key = "test-login-key"
+	config.ConfigMode.Security.LoginKey = key
+	sm := &SessionsManager{
+		Session:                 map[string]*session.Session{},
+		HttpProxyRuntimeStorage: memImp.NewRuntimeStorageMemImp(),
+	}
+	owner := grpcCtx(t, key, "run-owner")
+	cfg := &pb.HTTPConfig{RunId: "run-owner", Domain: "Case.example.com", RemoteIP: "192.168.1.2", RemotePort: 80}
+	if _, err := sm.CreateOneHTTP(owner, cfg); err != nil {
+		t.Fatal(err)
+	}
+	same := grpcCtx(t, key, "Run-Owner")
+	if _, err := sm.UpdateOneHTTP(same, &pb.HTTPConfig{RunId: "Run-Owner", Domain: "case.example.com", RemoteIP: "192.168.1.9", RemotePort: 81}); err != nil {
+		t.Fatalf("大小写不同的同一个 RunId 应能更新: %v", err)
+	}
+	got, err := sm.GetOneHTTP(same, &pb.HTTPConfig{Domain: "CASE.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RemoteIP != "192.168.1.9" || got.RemotePort != 81 {
+		t.Fatalf("映射没有按属主更新: %+v", got)
 	}
 }

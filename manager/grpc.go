@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"log"
 	"net"
+	"strings"
 )
 
 // grpc
@@ -53,13 +54,33 @@ func validateHTTPConfig(in *pb.HTTPConfig) error {
 	return nil
 }
 
+// sameRunID 比较网关 RunId。UUID 不区分大小写，前后空白也不算不同的网关。
+func sameRunID(a, b string) bool {
+	return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+// domainNotOwned 拒绝覆盖别人的域名。消息里带上当前属主的 RunId，
+// 管理后端确认数据库里已经没有这条域名时，才能代为删掉过期映射再登记。
+func domainNotOwned(owner string) error {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return status.Error(codes.PermissionDenied, "domain not owned by this run id")
+	}
+	return status.Errorf(codes.PermissionDenied, "domain not owned by this run id: %s", owner)
+}
+
 // ownedByAnother 判断 domain 是否已经映射给了别的 RunId。
-func (sm *SessionsManager) ownedByAnother(domain, runId string) bool {
+// 没有这条映射，或属主就是 runId（大小写不同也算同一个）时返回 false。
+// 是别人的映射时返回属主 RunId。
+func (sm *SessionsManager) ownedByAnother(domain, runId string) (string, bool) {
 	if domain == "" {
-		return false
+		return "", false
 	}
 	existing, err := sm.GetOneHttpProxy(domain)
-	return err == nil && existing.RunId != "" && existing.RunId != runId
+	if err != nil || strings.TrimSpace(existing.RunId) == "" || sameRunID(existing.RunId, runId) {
+		return "", false
+	}
+	return existing.RunId, true
 }
 
 func httpProxyFromConfig(in *pb.HTTPConfig) *HttpProxy {
@@ -86,8 +107,8 @@ func (sm *SessionsManager) CreateOneHTTP(ctx context.Context, in *pb.HTTPConfig)
 	in.RunId = claims.RunId
 	log.Println("CreateOneHTTP:", in.Domain)
 	// 创建会覆盖同名映射，所以和更新、删除一样要查归属，否则任何合法 token 都能把别人的域名指到自己的网关。
-	if sm.ownedByAnother(in.Domain, claims.RunId) {
-		return in, status.Error(codes.PermissionDenied, "domain not owned by this run id")
+	if owner, ok := sm.ownedByAnother(in.Domain, claims.RunId); ok {
+		return in, domainNotOwned(owner)
 	}
 	return in, sm.AddOrUpdateHttpProxy(httpProxyFromConfig(in))
 }
@@ -102,8 +123,8 @@ func (sm *SessionsManager) UpdateOneHTTP(ctx context.Context, in *pb.HTTPConfig)
 	}
 	in.RunId = claims.RunId
 	log.Println("UpdateOneHTTP:", in.Domain)
-	if sm.ownedByAnother(in.Domain, claims.RunId) {
-		return in, status.Error(codes.PermissionDenied, "domain not owned by this run id")
+	if owner, ok := sm.ownedByAnother(in.Domain, claims.RunId); ok {
+		return in, domainNotOwned(owner)
 	}
 	sm.DelHttpProxy(in.Domain)
 	return in, sm.AddOrUpdateHttpProxy(httpProxyFromConfig(in))
@@ -115,8 +136,8 @@ func (sm *SessionsManager) DeleteOneHTTP(ctx context.Context, in *pb.HTTPConfig)
 		return &emptypb.Empty{}, err
 	}
 	log.Println("DeleteOneHTTP:", in.Domain)
-	if sm.ownedByAnother(in.Domain, claims.RunId) {
-		return &emptypb.Empty{}, status.Error(codes.PermissionDenied, "domain not owned by this run id")
+	if owner, ok := sm.ownedByAnother(in.Domain, claims.RunId); ok {
+		return &emptypb.Empty{}, domainNotOwned(owner)
 	}
 	sm.DelHttpProxy(in.Domain)
 	return &emptypb.Empty{}, nil
@@ -131,8 +152,8 @@ func (sm *SessionsManager) GetOneHTTP(ctx context.Context, in *pb.HTTPConfig) (*
 	if err != nil {
 		return &pb.HTTPConfig{}, err
 	}
-	if config.RunId != claims.RunId {
-		return &pb.HTTPConfig{}, status.Error(codes.PermissionDenied, "domain not owned by this run id")
+	if !sameRunID(config.RunId, claims.RunId) {
+		return &pb.HTTPConfig{}, domainNotOwned(config.RunId)
 	}
 	return &pb.HTTPConfig{
 		Domain:           config.Domain,
@@ -154,7 +175,7 @@ func (sm *SessionsManager) GetAllHTTP(ctx context.Context, in *pb.Device) (*pb.H
 		return &pb.HTTPList{HTTPConfigs: cfgs}, err
 	}
 	for _, config := range sm.GetAllHttpProxy() {
-		if config.RunId == claims.RunId && config.RemoteIP == in.Addr {
+		if sameRunID(config.RunId, claims.RunId) && config.RemoteIP == in.Addr {
 			cfgs = append(cfgs, &pb.HTTPConfig{
 				Domain:           config.Domain,
 				RunId:            config.RunId,
