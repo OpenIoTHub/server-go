@@ -162,6 +162,97 @@ func TestProxyPlainTargetAndHostCase(t *testing.T) {
 	}
 }
 
+// 浏览器打开 https 会协商 h2。入口必须按 HTTP/2 把请求反代到目标；
+// 协商成功后仍回 HTTP/1.1 时，页面打不开，强制 HTTP/1.1 或走明文 HTTP 却正常。
+func TestHTTPSFrontSpeaksHTTP2(t *testing.T) {
+	f := newProxyFixture(t)
+	target := httptest.NewServer(http.HandlerFunc(targetHandler))
+	defer target.Close()
+	f.mapTo(t, "cam.example.com", target, false)
+
+	cfg := selfSignedTLS(t)
+	cfg.NextProtos = []string{"h2", "http/1.1"}
+	addr := f.serveTLS(t, cfg)
+
+	t.Run("http2", func(t *testing.T) {
+		code, proto, body := getTLS(t, addr, "cam.example.com", true)
+		if proto != "HTTP/2.0" {
+			t.Fatalf("协议 = %s，浏览器在 HTTPS 上使用 HTTP/2", proto)
+		}
+		if code != 200 || body != "hello host=cam.example.com" {
+			t.Fatalf("HTTP/2 → %d %q", code, body)
+		}
+	})
+	t.Run("http1", func(t *testing.T) {
+		code, proto, body := getTLS(t, addr, "cam.example.com", false)
+		if proto != "HTTP/1.1" {
+			t.Fatalf("协议 = %s", proto)
+		}
+		if code != 200 || body != "hello host=cam.example.com" {
+			t.Fatalf("HTTP/1.1 → %d %q", code, body)
+		}
+	})
+}
+
+func (f *proxyFixture) serveTLS(t *testing.T, cfg *tls.Config) string {
+	t.Helper()
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- f.sm.serveOn(raw, f.sm, cfg) }()
+	t.Cleanup(func() {
+		_ = raw.Close()
+		select {
+		case <-errCh:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	return raw.Addr().String()
+}
+
+func getTLS(t *testing.T, addr, host string, http2 bool) (int, string, string) {
+	t.Helper()
+	var protos http.Protocols
+	protos.SetHTTP1(true)
+	protos.SetHTTP2(http2)
+	next := []string{"http/1.1"}
+	if http2 {
+		next = []string{"h2", "http/1.1"}
+	}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				NextProtos:         next,
+			},
+			ForceAttemptHTTP2: http2,
+			Protocols:         &protos,
+		},
+	}
+	var last error
+	for i := 0; i < 50; i++ {
+		req, err := http.NewRequest(http.MethodGet, "https://"+addr+"/hello", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		resp, err := client.Do(req)
+		if err != nil {
+			last = err
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		body, _ := stdio.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Proto, string(body)
+	}
+	t.Fatal(last)
+	return 0, "", ""
+}
+
 // IfHttps 的目标由网关做 TLS。服务器这一跳再做 TLS 的话，请求到不了目标。
 func TestProxyTLSTarget(t *testing.T) {
 	f := newProxyFixture(t)

@@ -108,6 +108,13 @@ func (sess *SessionsManager) serveHTTP(addr string, handler http.Handler, tlsCon
 	if err != nil {
 		return err
 	}
+	return sess.serveOn(ln, handler, tlsConfig)
+}
+
+// serveOn 在 ln 上提供 HTTP 或 HTTPS。
+// 并发计数包在 TCP 上，TLS 留在最外层：net/http 只在拿到 *tls.Conn 时才按 ALPN 启用 HTTP/2。
+// 再套一层的话，浏览器协商到 h2 之后仍会收到 HTTP/1.1，HTTPS 页面打不开，HTTP 却正常。
+func (sess *SessionsManager) serveOn(ln net.Listener, handler http.Handler, tlsConfig *tls.Config) error {
 	ln = sess.guard.wrapListener(ln)
 	if tlsConfig != nil {
 		ln = &tlsHandshakeListener{Listener: ln, config: tlsConfig, timeout: tlsHandshakeTimeout}
