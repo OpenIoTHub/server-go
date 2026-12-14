@@ -1,50 +1,53 @@
 # Server for OpenIoTHub
+
+[简体中文](README.zh-CN.md)
+
 [![Build Status](https://travis-ci.com/OpenIoTHub/server-go.svg?branch=master)](https://travis-ci.com/OpenIoTHub/server-go)
 
 [![Get it from the Snap Store](https://snapcraft.io/static/images/badges/en/snap-store-white.svg)](https://snapcraft.io/server-go)
-## OpenIoTHub 物联网服务器
+## OpenIoTHub IoT server
 
-### 如果你有自建转发服务端的需求则可以自建此服务端，服务器需要同时开启指定的TCP，UDP端口
-#### 建好此服务器之后，[网关](https://github.com/OpenIoTHub/gateway-go/releases )就可以连接自建的服务器了！
+### If you need a self-hosted forwarding server, you can run this server yourself. The server must have the specified TCP and UDP ports open at the same time.
+#### Once this server is set up, a [gateway](https://github.com/OpenIoTHub/gateway-go/releases ) can connect to the server you host yourself!
 
 ```
-如果使用redis持久化保存Http代理配置请将配置文件中的redis的使能打开enabled: true
+To keep the HTTP proxy configuration in Redis, turn Redis on in the config file: enabled: true
 ```
 ```
-如果使用redis后OpenIoTHub App无法添加http代理成功请尝试在redis-cli中执行config set stop-writes-on-bgsave-error no
-参考：https://www.baidu.com/s?ie=UTF-8&wd=MISCONF Redis is configured to save RDB snapshots
+If the OpenIoTHub app cannot add an HTTP proxy after Redis is enabled, try running this in redis-cli: config set stop-writes-on-bgsave-error no
+See: https://www.baidu.com/s?ie=UTF-8&wd=MISCONF Redis is configured to save RDB snapshots
 127.0.0.1:6379> config set stop-writes-on-bgsave-error no
-如果配置redis后正常使用请忽略本条问题
+If it works normally once Redis is configured, ignore this note
 ```
 
 ```yaml
-my_public_ip_or_domian: "" #你运行本软件的服务器的域名或者ip地址，用来使用命令生成token时有用
+my_public_ip_or_domian: "" # Domain name or IP of the server running this software. Used when a command generates a token
 logconfig:
-  enablestdout: true #是否输出日志到控制台
-  logfilepath: "./mylog.log" #配置日志输出文件的位置，空则不输出到文件
+  enablestdout: true # Whether to write logs to the console
+  logfilepath: "./mylog.log" # Path of the log file. Empty means do not write a file
 common:
-  bind_addr: 0.0.0.0 #服务器监听的IP地址，默认监听所有
-  tcp_port: 34320 #服务器使用的tcp端口
-  kcp_port: 34320 #服务器使用的kcp(实际上是udp)端口
-  udp_p2p_port: 34321 #服务器使用的UDP端口，用于辅助p2p
-  kcp_p2p_port: 34322 #服务器使用的kcp（UDP）端口，用于辅助p2p
-  tls_port: 34321 #服务器使用的tls(实际上是tcp)端口，用于安全通信
-  grpc_port: 34322 #服务器使用的grpc(实际上是tcp)端口，用于grpc通信
-  http_port: 80 #服务器监听的http（tcp）端口，用于提供http代理功能
-  https_port: 443 #服务器监听的https（tcp）端口，用于提供https代理功能
+  bind_addr: 0.0.0.0 # IP address the server listens on. By default it listens on every address
+  tcp_port: 34320 # TCP port used by the server
+  kcp_port: 34320 # KCP port used by the server (it is actually UDP)
+  udp_p2p_port: 34321 # UDP port used by the server, for assisting P2P
+  kcp_p2p_port: 34322 # KCP (UDP) port used by the server, for assisting P2P
+  tls_port: 34321 # TLS port used by the server (it is actually TCP), for secure communication
+  grpc_port: 34322 # gRPC port used by the server (it is actually TCP), for gRPC
+  http_port: 80 # HTTP (TCP) port the server listens on, for the HTTP proxy
+  https_port: 443 # HTTPS (TCP) port the server listens on, for the HTTPS proxy
 security:
-  login_key: HLLdsa544&*S #用户自定义的服务器秘钥，此为默认，用户个人使用服务器请修改
+  login_key: HLLdsa544&*S # Server secret you set yourself. This is the default; change it when you run the server for your own use
   tls_Cert_file_path: ""
   tls_key_file_path: ""
   https_cert_file_path: ""
   https_key_file_path: ""
 redisconfig:
-  enabled: false #是否使用redis保存用户http代理配置 <----这里打开redis
-  network: tcp  #redis使用tcp连接，默认即可
-  address: 127.0.0.1:6379 #redis的地址，默认本机，redis默认端口6379，请根据自己的redis配置
-  database: 0 #redis的默认服务器0，如果你不懂请保持0
-  needAuth: false #redis是否需要密码验证，默认不需要false，如果你的redis需要密码请将false改为true并配置下面password为redis密码
-  password: "" #redis的密码，needAuth:true时有效
+  enabled: false # Whether to store the user's HTTP proxy configuration in Redis <---- turn Redis on here
+  network: tcp  # Redis uses a TCP connection. The default is fine
+  address: 127.0.0.1:6379 # Redis address. Localhost by default. Redis's default port is 6379; match your own Redis
+  database: 0 # Redis database 0. Keep 0 if you are not sure
+  needAuth: false # Whether Redis requires a password. The default is false. If your Redis needs a password, change false to true and set password below to that password
+  password: "" # Redis password. Used when needAuth:true
 ```
 
 You can install the pre-compiled binary (in several different ways),
