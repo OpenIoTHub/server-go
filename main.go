@@ -133,6 +133,9 @@ func run() (err error) {
 	go manager.SessionsCtl.StartgRpcListenAndServ()
 	go manager.SessionsCtl.StartHttpListenAndServ()
 	go nettool.RunUDPApiServer(config.ConfigMode.Common.UdpApiPort)
+	if config.ConfigMode.Common.UdpApiPort > 0 && config.ConfigMode.Common.UdpApiPort+2 <= 65535 {
+		go nettool.RunUDPApiServer(config.ConfigMode.Common.UdpApiPort + 2)
+	}
 	go nettool.RunKCPApiServer(config.ConfigMode.Common.KcpApiPort)
 	log.Println("服务器正在运行，网关配置请根据本服务器配置填写！")
 	return

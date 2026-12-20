@@ -50,6 +50,12 @@ func (sm *SessionsManager) connHdl(conn net.Conn) {
 		kept = sm.gatewayWorkConn(conn, m, peer)
 	case *models.OpenIoTHubLogin:
 		kept = sm.startOpenIoTHubLogin(conn, m, peer)
+	case *models.GetMyUDPPublicAddr:
+		// 反射观测到的公网 TCP 源地址，供 TCP 打洞获取外网映射端口。
+		if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			_ = msg.WriteMsg(conn, &net.UDPAddr{IP: tcpAddr.IP, Port: tcpAddr.Port})
+		}
 	default:
 		log.Printf("%s: 首条消息不是登录类消息", peer)
 	}
